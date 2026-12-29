@@ -94,31 +94,68 @@ type resourceMeta struct {
 // resolveMeta maps a Bicep resource type name + API version to the
 // Kubernetes kind/apiVersion pair. Known catalogue types are resolved
 // exactly; anything else (CRDs, preview groups) is passed through with the
-// Bicep type prefix used as the API group.
-func resolveMeta(bicepType, apiVersion string) resourceMeta {
-	if k, ok := k8s.LookupKind(bicepType); ok {
-		if apiVersion == "" || apiVersion == k.Version {
-			return resourceMeta{kind: k.Kind, apiVersion: k.APIVersion(), namespaced: k.Namespaced, known: true}
+// Bicep type prefix used as the API group. A "@<version>" suffix on the
+// type name (the Bicep type-reference form) is stripped before catalogue
+// matching, and a catalogue kind whose version disagrees with either the
+// suffix or the supplied apiVersion is an error, not a silent fallback:
+// falling through would emit a manifest for a version that does not exist.
+func resolveMeta(bicepType, apiVersion string) (resourceMeta, error) {
+	base, suffix, _ := strings.Cut(bicepType, "@")
+
+	if k, ok := k8s.LookupKind(base); ok {
+		if suffix != "" && suffix != k.Version {
+			return resourceMeta{}, fmt.Errorf("type %q declares version %q, but catalogue kind %s is version %s", bicepType, suffix, k.BicepTypeName(), k.Version)
 		}
+
+		if apiVersion != "" && apiVersion != k.Version {
+			return resourceMeta{}, fmt.Errorf("type %q has apiVersion %q, but catalogue kind %s is version %s", bicepType, apiVersion, k.BicepTypeName(), k.Version)
+		}
+
+		return resourceMeta{kind: k.Kind, apiVersion: k.APIVersion(), namespaced: k.Namespaced, known: true}, nil
 	}
+
 	// Fallback: "<group>/<Kind>@<version>" straight through.
-	parts := strings.SplitN(bicepType, "/", 2)
+	parts := strings.SplitN(base, "/", 2)
 	if len(parts) != 2 || parts[1] == "" {
-		return resourceMeta{kind: bicepType, apiVersion: apiVersion, known: false}
+		return resourceMeta{kind: base, apiVersion: apiVersion, known: false}, nil
 	}
 
 	group := parts[0]
 	kind := parts[1]
 
 	if apiVersion == "" {
+		apiVersion = suffix
+	}
+
+	if apiVersion == "" {
 		apiVersion = "v1"
 	}
 
 	if group == "core" {
-		return resourceMeta{kind: kind, apiVersion: apiVersion, known: false}
+		return resourceMeta{kind: kind, apiVersion: apiVersion, known: false}, nil
 	}
 
-	return resourceMeta{kind: kind, apiVersion: fmt.Sprintf("%s/%s", group, apiVersion), namespaced: true, known: false}
+	return resourceMeta{kind: kind, apiVersion: fmt.Sprintf("%s/%s", group, apiVersion), namespaced: true, known: false}, nil
+}
+
+// validateScope checks metadata.namespace against a catalogue kind's
+// scope: a namespaced kind without one is rejected by the API server, and
+// a cluster-scoped kind with one too. Fallback kinds (unknown CRDs, raw
+// documents) skip the check: their scope is not known.
+func validateScope(meta resourceMeta, ns string) error {
+	if !meta.known {
+		return nil
+	}
+
+	if meta.namespaced && ns == "" {
+		return fmt.Errorf("metadata.namespace is required for namespaced kind %s (it defaults to \"default\" at apply time, so the manifest must say so)", meta.kind)
+	}
+
+	if !meta.namespaced && ns != "" {
+		return fmt.Errorf("%s is cluster-scoped: metadata.namespace must not be set", meta.kind)
+	}
+
+	return nil
 }
 
 // manifestResult is the computed manifest for a resource.
@@ -135,7 +172,10 @@ type manifestResult struct {
 // computeManifest validates the resource properties and renders the YAML
 // manifest (apiVersion/kind are added by the extension).
 func computeManifest(req *resourceRequest) (*manifestResult, error) {
-	meta := resolveMeta(req.Type, req.APIVersion)
+	meta, err := resolveMeta(req.Type, req.APIVersion)
+	if err != nil {
+		return nil, err
+	}
 
 	var body map[string]any
 	if err := json.Unmarshal([]byte(req.Properties), &body); err != nil {
@@ -183,18 +223,8 @@ func computeManifest(req *resourceRequest) (*manifestResult, error) {
 
 	ns := metadataNamespace(source)
 
-	// Scope check: a namespaced kind without metadata.namespace is rejected
-	// by the API server, and a cluster-scoped kind with one too. Fallback
-	// kinds (unknown CRDs, raw documents) skip the check: their scope is not
-	// known (see the README open items).
-	if meta.known {
-		if meta.namespaced && ns == "" {
-			return nil, fmt.Errorf("metadata.namespace is required for namespaced kind %s (it defaults to \"default\" at apply time, so the manifest must say so)", meta.kind)
-		}
-
-		if !meta.namespaced && ns != "" {
-			return nil, fmt.Errorf("%s is cluster-scoped: metadata.namespace must not be set", meta.kind)
-		}
+	if err := validateScope(meta, ns); err != nil {
+		return nil, err
 	}
 
 	doc := make(map[string]any, len(source)+2)
@@ -719,13 +749,152 @@ func writeManifest(cfg *extensionConfig, r *manifestResult) (string, error) {
 		return "", err
 	}
 
-	if err := os.WriteFile(path, []byte(r.yaml), 0o600); err != nil {
+	// The Bicep CLI does not clean the output directory between runs, so a
+	// resource removed or renamed since the previous run would leave its
+	// file for Flux to consume. Delete only files the previous run recorded
+	// as generated (see generatedMarkerName) that this run has not written
+	// yet — never an unrecorded file the user placed there.
+	if err := reconcileStaleSingleFiles(dir, fileName); err != nil {
+		return "", err
+	}
+
+	if err := writeFileAtomic(path, []byte(r.yaml)); err != nil {
 		return "", fmt.Errorf("failed to write manifest file %q: %w", path, err)
 	}
 
 	singleFileOwners[fileKey(dir, fileName)] = owner
 
+	if err := saveGeneratedMarker(dir, writtenSingleFileNames(dir)); err != nil {
+		return "", fmt.Errorf("failed to record generated manifest %q: %w", path, err)
+	}
+
 	return path, nil
+}
+
+// generatedMarkerName is the file in a single-file output directory
+// recording the file names the extension generated in the previous run
+// (a JSON array of plain file names). It is the only authority for
+// deleting stale outputs: files not listed here are never removed.
+const generatedMarkerName = ".k8smanifest-generated.json"
+
+// reconcileStaleSingleFiles deletes, in dir, every file recorded by the
+// previous run that this run has not written yet (and that is not the file
+// about to be written). Caller must hold singleFileMu.
+func reconcileStaleSingleFiles(dir, current string) error {
+	previous, err := loadGeneratedMarker(dir)
+	if err != nil {
+		return err
+	}
+
+	written := make(map[string]bool, len(singleFileOwners))
+	for _, name := range writtenSingleFileNames(dir) {
+		written[name] = true
+	}
+
+	for _, name := range previous {
+		if name == current || written[name] || !isPlainFileName(name) {
+			continue
+		}
+
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("failed to remove stale manifest %q: %w", name, err)
+		}
+	}
+
+	return nil
+}
+
+// isPlainFileName reports whether name is a bare file name (no directory
+// component, not "." or "..") — marker entries are validated before any
+// deletion, so a hand-edited marker cannot aim the cleanup elsewhere.
+func isPlainFileName(name string) bool {
+	return name != "" && name != "." && name != ".." && filepath.Base(name) == name && name != generatedMarkerName
+}
+
+// writtenSingleFileNames returns the file names this process has written
+// in dir, in sorted order. Caller must hold singleFileMu.
+func writtenSingleFileNames(dir string) []string {
+	prefix := dir + "\x00"
+
+	var names []string
+
+	for key := range singleFileOwners {
+		if name, ok := strings.CutPrefix(key, prefix); ok {
+			names = append(names, name)
+		}
+	}
+
+	sort.Strings(names)
+
+	return names
+}
+
+// loadGeneratedMarker reads the previous run's generated-file list. A
+// missing marker means no previous run (nothing to clean); a malformed one
+// is treated the same, so a corrupt marker causes no deletions.
+func loadGeneratedMarker(dir string) ([]string, error) {
+	b, err := os.ReadFile(filepath.Join(dir, generatedMarkerName)) // #nosec G304 -- dir is the configured output directory
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+
+		return nil, fmt.Errorf("failed to read generated-files marker in %q: %w", dir, err)
+	}
+
+	var names []string
+
+	if err := json.Unmarshal(b, &names); err != nil {
+		return nil, nil //nolint:nilerr // a malformed marker means no previous run, so no deletions
+	}
+
+	return names, nil
+}
+
+// saveGeneratedMarker records names as this run's generated files.
+func saveGeneratedMarker(dir string, names []string) error {
+	b, err := json.Marshal(names)
+	if err != nil {
+		return err
+	}
+
+	return writeFileAtomic(filepath.Join(dir, generatedMarkerName), b)
+}
+
+// writeFileAtomic writes data to path via a temporary file in the same
+// directory, renamed over the destination once fully written and closed.
+// An interrupted write therefore leaves either the previous file or the
+// new one, never a truncated destination. The destination keeps mode 0600
+// (the mode os.CreateTemp creates). On any failure the temp file is
+// removed and the destination is untouched.
+func writeFileAtomic(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".manifest-*")
+	if err != nil {
+		return err
+	}
+
+	tmpName := tmp.Name()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+
+		return err
+	}
+
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+
+		return err
+	}
+
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+
+		return err
+	}
+
+	return nil
 }
 
 // containedPath joins fileName onto dir and refuses the result when it
@@ -912,7 +1081,7 @@ func writeCombinedManifest(cfg *extensionConfig, r *manifestResult) (string, err
 
 	path := filepath.Join(dir, combinedFileName)
 
-	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+	if err := writeFileAtomic(path, buf.Bytes()); err != nil {
 		return "", fmt.Errorf("failed to write combined manifest file %q: %w", path, err)
 	}
 

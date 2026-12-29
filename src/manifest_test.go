@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bicep-ext-k8smanifest/k8s"
 	"bytes"
 	"fmt"
 	"os"
@@ -18,23 +19,27 @@ import (
 // tests; naming them keeps goconst (min-occurrences 4) quiet without
 // restructuring the test tables.
 const (
-	deploymentKind = "Deployment"
-	namespaceType  = "core/Namespace"
-	configMapType  = "core/ConfigMap"
-	configMapKind  = "ConfigMap"
-	apiVersionKey  = "apiVersion"
-	kindKey        = "kind"
-	metadataKey    = "metadata"
-	nameKey        = "name"
-	objectType     = "ObjectType"
-	outDir         = "out" // extension-config outputDir used by the write tests
+	deploymentKind          = "Deployment"
+	deploymentAPIVersion    = "apps/v1"
+	namespaceType           = "core/Namespace"
+	configMapType           = "core/ConfigMap"
+	configMapKind           = "ConfigMap"
+	networkPolicyType       = "networking.k8s.io/NetworkPolicy@v1"
+	networkPolicyKind       = "NetworkPolicy"
+	networkPolicyAPIVersion = "networking.k8s.io/v1"
+	apiVersionKey           = "apiVersion"
+	kindKey                 = "kind"
+	metadataKey             = "metadata"
+	nameKey                 = "name"
+	objectType              = "ObjectType"
+	outDir                  = "out" // extension-config outputDir used by the write tests
 )
 
 func TestComputeManifestDeployment(t *testing.T) {
 	t.Parallel()
 
 	req := &resourceRequest{
-		Type:       "apps/Deployment",
+		Type:       deploymentBicepType,
 		APIVersion: "v1",
 		Properties: `{"metadata":{"name":"web","namespace":"apps","labels":{"app":"web"}},"spec":{"replicas":2}}`,
 		config:     &extensionConfig{OutputDir: "manifests"},
@@ -45,11 +50,11 @@ func TestComputeManifestDeployment(t *testing.T) {
 		t.Fatalf("computeManifest: %v", err)
 	}
 
-	if result.meta.apiVersion != "apps/v1" {
+	if result.meta.apiVersion != deploymentAPIVersion {
 		t.Errorf("apiVersion = %q, want apps/v1", result.meta.apiVersion)
 	}
 
-	if result.meta.kind != "Deployment" {
+	if result.meta.kind != deploymentKind {
 		t.Errorf("kind = %q, want Deployment", result.meta.kind)
 	}
 
@@ -210,7 +215,7 @@ func TestWriteManifestCombinedRawOrder(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 
-	writeCombinedOrder(t, dir, "apps/Deployment", "web",
+	writeCombinedOrder(t, dir, deploymentBicepType, "web",
 		`{"metadata":{"name":"web","namespace":"ns1"},"spec":{"replicas":1,"selector":{"matchLabels":{"app":"web"}},"template":{"metadata":{"labels":{"app":"web"}},"spec":{"containers":[{"name":"c","image":"nginx"}]}}}}`)
 	kinds := writeCombinedOrder(t, dir, "k8smanifest/Raw", "web-secret",
 		`{"document":{"apiVersion":"v1","kind":"Secret","metadata":{"name":"web-secret","namespace":"ns1"},"data":{"k":"ENC[AES256_GCM,data:xyz,iv:abc,tag:def,type:str]"},"sops":{"mac":"ENC[AES256_GCM,data:mac,iv:m2c,tag:mae,type:str"}}}`)
@@ -235,7 +240,7 @@ func TestComputeManifestDropsNullProps(t *testing.T) {
 	t.Parallel()
 
 	req := &resourceRequest{
-		Type:       "networking.k8s.io/NetworkPolicy@v1",
+		Type:       networkPolicyType,
 		APIVersion: "v1",
 		Properties: `{"metadata":{"name":"np1","namespace":"ns1"},"spec":{"ingress":[{"from":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"a"}},"podSelector":null}],"ports":[{"protocol":null,"port":80}]}]}}`,
 		config:     &extensionConfig{OutputDir: outDir},
@@ -244,6 +249,10 @@ func TestComputeManifestDropsNullProps(t *testing.T) {
 	result, err := computeManifest(req)
 	if err != nil {
 		t.Fatalf("computeManifest: %v", err)
+	}
+
+	if result.meta.kind != networkPolicyKind || !result.meta.known {
+		t.Errorf("meta = %+v, want the catalogued NetworkPolicy (the @v1 type form must resolve)", result.meta)
 	}
 
 	for _, absent := range []string{"podSelector", "protocol", "null"} {
@@ -260,11 +269,102 @@ func TestComputeManifestDropsNullProps(t *testing.T) {
 	}
 }
 
+// TestResolveMeta: a "@<version>" suffix is stripped before catalogue
+// matching, a catalogue kind whose version disagrees with the suffix or
+// the supplied apiVersion is an error, and fallback kinds keep their kind
+// clean of the suffix.
+func TestResolveMeta(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		typ      string
+		apiVer   string
+		wantKind string
+		wantAPI  string
+		wantKnow bool
+		wantErr  bool
+	}{
+		{"versioned type", networkPolicyType, "v1", networkPolicyKind, networkPolicyAPIVersion, true, false},
+		{"unversioned type", deploymentBicepType, "v1", deploymentKind, deploymentAPIVersion, true, false},
+		{"versioned type, no apiVersion", "apps/Deployment@v1", "", deploymentKind, deploymentAPIVersion, true, false},
+		{"apiVersion mismatch", deploymentBicepType, "v2", "", "", false, true},
+		{"suffix mismatch", "apps/Deployment@v2", "v1", "", "", false, true},
+		{"fallback", "example.com/MyWidget", "v1alpha1", "MyWidget", "example.com/v1alpha1", false, false},
+		{"fallback with suffix only", "example.com/MyWidget@v1alpha1", "", "MyWidget", "example.com/v1alpha1", false, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			meta, err := resolveMeta(tc.typ, tc.apiVer)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("resolveMeta(%q, %q): err = %v, wantErr = %v", tc.typ, tc.apiVer, err, tc.wantErr)
+			}
+
+			if tc.wantErr {
+				return
+			}
+
+			if meta.kind != tc.wantKind || meta.apiVersion != tc.wantAPI || meta.known != tc.wantKnow {
+				t.Errorf("resolveMeta(%q, %q) = %+v, want kind %q apiVersion %q known %v", tc.typ, tc.apiVer, meta, tc.wantKind, tc.wantAPI, tc.wantKnow)
+			}
+		})
+	}
+}
+
+// TestWriteFileAtomic: a successful write leaves only the destination (no
+// temp file), overwrites a previous file, and a write into a missing
+// directory errors without leaving anything behind.
+func TestWriteFileAtomic(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "out.yaml")
+
+	if err := writeFileAtomic(path, []byte("first")); err != nil {
+		t.Fatalf("writeFileAtomic: %v", err)
+	}
+
+	if err := writeFileAtomic(path, []byte("second")); err != nil {
+		t.Fatalf("writeFileAtomic overwrite: %v", err)
+	}
+
+	b, err := os.ReadFile(path) //nolint:gosec // path is a fixed temp test dir
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if string(b) != "second" {
+		t.Errorf("file content = %q, want second", b)
+	}
+
+	if info, err := os.Stat(path); err != nil {
+		t.Fatal(err)
+	} else if info.Mode().Perm() != 0o600 {
+		t.Errorf("file mode = %o, want 0600", info.Mode().Perm())
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(entries) != 1 {
+		t.Errorf("output dir has %d entries, want only the destination (no temp file): %v", len(entries), entries)
+	}
+
+	if err := writeFileAtomic(filepath.Join(dir, "missing", "out.yaml"), []byte("x")); err == nil {
+		t.Error("write into a missing directory: expected an error, got nil")
+	}
+}
+
 func TestComputeManifestRequiresName(t *testing.T) {
 	t.Parallel()
 
 	req := &resourceRequest{
-		Type:       "apps/Deployment",
+		Type:       deploymentBicepType,
 		APIVersion: "v1",
 		Properties: `{"metadata":{"namespace":"apps"},"spec":{"replicas":1}}`,
 		config:     &extensionConfig{},
@@ -349,7 +449,7 @@ func TestRenderYAMLNnumbers(t *testing.T) {
 	t.Parallel()
 
 	s, err := renderYAML(map[string]any{
-		apiVersionKey: "apps/v1",
+		apiVersionKey: deploymentAPIVersion,
 		kindKey:       deploymentKind,
 		metadataKey:   map[string]any{"name": "d"},
 		"spec":        map[string]any{"replicas": float64(2), "threshold": 0.5},
@@ -445,8 +545,16 @@ func TestWriteManifestCombined(t *testing.T) {
 func writeCombinedOrder(t *testing.T, dir, typ, name, props string) []string {
 	t.Helper()
 
+	// Derive the apiVersion from the catalogue (HorizontalPodAutoscaler is
+	// v2, most kinds are v1) instead of hardcoding v1: resolveMeta now
+	// rejects a mismatch instead of silently falling back.
+	apiVersion := "v1"
+	if k, ok := k8s.LookupKind(strings.SplitN(typ, "@", 2)[0]); ok {
+		apiVersion = k.Version
+	}
+
 	cfg := &extensionConfig{OutputDir: dir, Combine: true}
-	req := &resourceRequest{Type: typ, APIVersion: "v1", Properties: props, config: cfg}
+	req := &resourceRequest{Type: typ, APIVersion: apiVersion, Properties: props, config: cfg}
 
 	res, err := computeManifest(req)
 	if err != nil {
@@ -492,7 +600,7 @@ func TestWriteManifestCombinedSameNameAcrossNamespaces(t *testing.T) {
 
 	for _, ns := range []string{"d1-z01-web", "d1-z02-web"} {
 		r := &resourceRequest{
-			Type:       "networking.k8s.io/NetworkPolicy@v1",
+			Type:       networkPolicyType,
 			APIVersion: "v1",
 			Properties: fmt.Sprintf(`{"metadata":{"name":"web-allow-http","namespace":%q},"spec":{"podSelector":{},"policyTypes":["Ingress"]}}`, ns),
 			config:     cfg,
@@ -523,7 +631,7 @@ func TestWriteManifestCombinedSameNameAcrossNamespaces(t *testing.T) {
 	// A re-invocation for the same (kind, namespace, name) must replace,
 	// not duplicate.
 	r := &resourceRequest{
-		Type:       "networking.k8s.io/NetworkPolicy@v1",
+		Type:       networkPolicyType,
 		APIVersion: "v1",
 		Properties: `{"metadata":{"name":"web-allow-http","namespace":"d1-z01-web"},"spec":{"podSelector":{},"policyTypes":["Ingress"]}}`,
 		config:     cfg,
@@ -561,7 +669,7 @@ func TestWriteManifestCombinedOrder(t *testing.T) {
 	// Written in deliberately unhelpful order (workload, scaler, config,
 	// namespace last); the combined file must come out in deploy order:
 	// namespace, config, workload, scaler.
-	writeCombinedOrder(t, dir, "apps/Deployment", "web",
+	writeCombinedOrder(t, dir, deploymentBicepType, "web",
 		`{"metadata":{"name":"web","namespace":"ns1"},"spec":{"replicas":1,"selector":{"matchLabels":{"app":"web"}},"template":{"metadata":{"labels":{"app":"web"}},"spec":{"containers":[{"name":"c","image":"nginx"}]}}}}`)
 	writeCombinedOrder(t, dir, "autoscaling/HorizontalPodAutoscaler", "web-hpa",
 		fmt.Sprintf(`{"metadata":{"name":"web-hpa","namespace":"ns1"},"spec":{"scaleTargetRef":{"apiVersion":"apps/v1","kind":"%s","name":"web"},"maxReplicas":2}}`, deploymentKind))
@@ -640,13 +748,8 @@ func TestSingleFileSameNameAcrossNamespaces(t *testing.T) {
 		}
 	}
 
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if len(entries) != 2 {
-		t.Fatalf("want 2 files (one per namespace), got %d — one namespace was silently overwritten", len(entries))
+	if got := manifestEntries(t, dir); len(got) != 2 {
+		t.Fatalf("want 2 files (one per namespace), got %d — one namespace was silently overwritten", len(got))
 	}
 }
 
@@ -805,6 +908,26 @@ func TestCombinedNamelessDisambiguation(t *testing.T) {
 	}
 }
 
+// manifestEntries returns the output directory's entries other than the
+// generated-files marker (single-file writes record one).
+func manifestEntries(t *testing.T, dir string) []os.DirEntry {
+	t.Helper()
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out := entries[:0]
+	for _, e := range entries {
+		if e.Name() != generatedMarkerName {
+			out = append(out, e)
+		}
+	}
+
+	return out
+}
+
 // writeNamelessEvent writes one core Event with no metadata.name into the
 // combined file at dir.
 func writeNamelessEvent(t *testing.T, dir, reason string) {
@@ -878,6 +1001,69 @@ func TestCombinedNamelessOrderIsContentBased(t *testing.T) {
 
 	if !bytes.Equal(b1, b2) {
 		t.Errorf("combined.yaml differs by write order:\nfirst:\n%s\nsecond:\n%s", b1, b2)
+	}
+}
+
+// TestWriteManifestRemovesStaleSingleFiles: a file recorded by a previous
+// run (the generated-files marker) that this run does not rewrite is
+// deleted, while a file the marker does not list is left alone. Seeding the
+// marker directly simulates the previous process, which the CLI does not
+// clean up between runs.
+func TestWriteManifestRemovesStaleSingleFiles(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	stale := filepath.Join(dir, "config-map-default-old.yaml")
+	if err := os.WriteFile(stale, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	unrelated := filepath.Join(dir, "keep-me.txt")
+	if err := os.WriteFile(unrelated, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	marker := `["config-map-default-old.yaml", "../escape.yaml", "."]`
+	if err := os.WriteFile(filepath.Join(dir, generatedMarkerName), []byte(marker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	r := &resourceRequest{
+		Type:       configMapType,
+		APIVersion: "v1",
+		Properties: `{"metadata":{"name":"new","namespace":"default"},"data":{"k":"v"}}`,
+		config:     &extensionConfig{OutputDir: dir},
+	}
+
+	res, err := computeManifest(r)
+	if err != nil {
+		t.Fatalf("computeManifest: %v", err)
+	}
+
+	if _, err := writeManifest(&extensionConfig{OutputDir: dir}, res); err != nil {
+		t.Fatalf("writeManifest: %v", err)
+	}
+
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Errorf("stale recorded file still present (stat err = %v)", err)
+	}
+
+	if _, err := os.Stat(unrelated); err != nil {
+		t.Errorf("unrecorded file was removed by stale cleanup: %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, "config-map-default-new.yaml")); err != nil {
+		t.Errorf("new manifest not written: %v", err)
+	}
+
+	names, err := loadGeneratedMarker(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(names) != 1 || names[0] != "config-map-default-new.yaml" {
+		t.Errorf("marker after write = %v, want only the new file", names)
 	}
 }
 
@@ -1004,13 +1190,8 @@ func TestSingleFileReinvocation(t *testing.T) {
 		t.Fatal("expected a collision error for a different document on the same file, got nil")
 	}
 
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if len(entries) != 1 {
-		t.Fatalf("want exactly 1 file after re-invocation, got %d", len(entries))
+	if got := manifestEntries(t, dir); len(got) != 1 {
+		t.Fatalf("want exactly 1 file after re-invocation, got %d", len(got))
 	}
 }
 
@@ -1050,11 +1231,7 @@ func TestSingleFileNamelessDisambiguation(t *testing.T) {
 		t.Fatalf("second (distinct nameless) writeManifest must not error, got %v", err)
 	}
 
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-
+	entries := manifestEntries(t, dir)
 	if len(entries) != 2 {
 		names := make([]string, 0, len(entries))
 		for _, e := range entries {

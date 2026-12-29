@@ -13,6 +13,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"maps"
 	"net"
@@ -167,6 +168,14 @@ func parseRequest(req *extension.ResourceSpecification) (*resourceRequest, error
 
 		if err := dec.Decode(cfg); err != nil {
 			return nil, errors.New("failed to parse extension configuration: " + err.Error())
+		}
+
+		// Decoder.Decode reads exactly one value: require that only
+		// trailing whitespace follows, so a second value or garbage is a
+		// loud error instead of silently ignored config.
+		var trailing any
+		if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+			return nil, errors.New("failed to parse extension configuration: unexpected trailing data")
 		}
 	}
 

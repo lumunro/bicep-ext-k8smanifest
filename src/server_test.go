@@ -175,6 +175,40 @@ func TestGRPCCreateOrUpdate(t *testing.T) {
 	}
 }
 
+// TestParseRequestTrailingJSON: the config decoder must reject trailing
+// data after the first JSON value, while trailing whitespace is fine.
+func TestParseRequestTrailingJSON(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		cfg  string
+		want bool // want an error
+	}{
+		{"clean", `{"outputDir":"x"}`, false},
+		{"trailing whitespace", "{\"outputDir\":\"x\"}  \n", false},
+		{"trailing garbage", `{"outputDir":"x"} trailing`, true},
+		{"second value", `{"outputDir":"x"} {"outputDir":"y"}`, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := tc.cfg
+
+			_, err := parseRequest(&extension.ResourceSpecification{Config: &cfg})
+			if (err != nil) != tc.want {
+				t.Fatalf("parseRequest(%q): err = %v, wantErr = %v", tc.cfg, err, tc.want)
+			}
+
+			if tc.want && err != nil && !strings.Contains(err.Error(), "failed to parse extension configuration") {
+				t.Errorf("error = %v, want a parse-configuration error", err)
+			}
+		})
+	}
+}
+
 func TestGRPCCreateOrUpdateUnknownConfigKey(t *testing.T) {
 	t.Parallel()
 
