@@ -33,3 +33,6 @@ go.work.sum
 
 # Custom
 
+# Build output (scripts/build.sh, scripts/release-build.sh)
+bin/
+
