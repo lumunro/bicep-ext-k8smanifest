@@ -805,6 +805,82 @@ func TestCombinedNamelessDisambiguation(t *testing.T) {
 	}
 }
 
+// writeNamelessEvent writes one core Event with no metadata.name into the
+// combined file at dir.
+func writeNamelessEvent(t *testing.T, dir, reason string) {
+	t.Helper()
+
+	cfg := &extensionConfig{OutputDir: dir, Combine: true}
+	r := &resourceRequest{
+		Type:       "core/Event",
+		APIVersion: "v1",
+		Properties: fmt.Sprintf(`{"metadata":{"namespace":"a"},"reason":%q,"message":%q}`, reason, "m-"+reason),
+		config:     cfg,
+	}
+
+	res, err := computeManifest(r)
+	if err != nil {
+		t.Fatalf("computeManifest(%s): %v", reason, err)
+	}
+
+	if _, err := writeManifest(cfg, res); err != nil {
+		t.Fatalf("writeManifest(%s): %v", reason, err)
+	}
+}
+
+// TestCombinedNamelessReinvocationOfSecond: re-invoking the *second*
+// nameless document (the one re-keyed to "unnamed_1") must dedupe, not
+// allocate "unnamed_2" — the first-match scan used to find the first
+// document instead and duplicate.
+func TestCombinedNamelessReinvocationOfSecond(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	writeNamelessEvent(t, dir, "r1")
+	writeNamelessEvent(t, dir, "r2")
+	writeNamelessEvent(t, dir, "r2")
+
+	b, err := os.ReadFile(filepath.Join(dir, combinedFileName)) //nolint:gosec // path is a fixed temp test dir
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := strings.Count(string(b), "kind: Event"); got != 2 {
+		t.Errorf("want exactly 2 event documents, got %d:\n%s", got, b)
+	}
+}
+
+// TestCombinedNamelessOrderIsContentBased: the same two nameless documents
+// written in opposite orders must render byte-identical combined.yaml —
+// the re-keyed names are assigned in arrival order, so the sort must not
+// depend on them.
+func TestCombinedNamelessOrderIsContentBased(t *testing.T) {
+	t.Parallel()
+
+	first, second := t.TempDir(), t.TempDir()
+
+	writeNamelessEvent(t, first, "r1")
+	writeNamelessEvent(t, first, "r2")
+
+	writeNamelessEvent(t, second, "r2")
+	writeNamelessEvent(t, second, "r1")
+
+	b1, err := os.ReadFile(filepath.Join(first, combinedFileName)) //nolint:gosec // path is a fixed temp test dir
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	b2, err := os.ReadFile(filepath.Join(second, combinedFileName)) //nolint:gosec // path is a fixed temp test dir
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !bytes.Equal(b1, b2) {
+		t.Errorf("combined.yaml differs by write order:\nfirst:\n%s\nsecond:\n%s", b1, b2)
+	}
+}
+
 // TestSingleFileFilenameCollision guards the silent-clobber bug: two
 // distinct resources mapping to the same file must fail, not overwrite
 // each other.

@@ -764,6 +764,16 @@ func disambiguateSingleFileName(dir, fileName string, owner singleFileOwner) (st
 // those, replacement would silently drop the first document, so the new one
 // is re-keyed under a fresh name ("unnamed_2", "probe_job_2", ...) instead.
 func upsertCombinedDoc(docs []combinedDoc, doc combinedDoc) []combinedDoc {
+	// A re-invocation of a nameless document must dedupe against the
+	// re-keyed entry it created on its first write ("unnamed_1", ...),
+	// not just against the original key: scanning only by name finds the
+	// first document, sees different YAML, and allocates a fresh suffix.
+	// Identical YAML under the same apiVersion/kind/namespace is the same
+	// document, whatever bookkeeping name it was given.
+	if !doc.explicitName && hasIdenticalNamelessDoc(docs, doc) {
+		return docs
+	}
+
 	for i, d := range docs {
 		if d.apiVersion != doc.apiVersion || d.kind != doc.kind || d.namespace != doc.namespace || d.name != doc.name {
 			continue
@@ -795,6 +805,19 @@ func upsertCombinedDoc(docs []combinedDoc, doc combinedDoc) []combinedDoc {
 	}
 
 	return append(docs, doc)
+}
+
+// hasIdenticalNamelessDoc reports whether docs already holds a document
+// identical to doc (same apiVersion, kind, namespace and rendered YAML),
+// under whatever re-keyed name it was given.
+func hasIdenticalNamelessDoc(docs []combinedDoc, doc combinedDoc) bool {
+	for _, d := range docs {
+		if d.apiVersion == doc.apiVersion && d.kind == doc.kind && d.namespace == doc.namespace && d.yaml == doc.yaml {
+			return true
+		}
+	}
+
+	return false
 }
 
 func docKeyExists(docs []combinedDoc, apiVersion, kind, namespace, name string) bool {
@@ -863,6 +886,15 @@ func writeCombinedManifest(cfg *extensionConfig, r *manifestResult) (string, err
 		// extension received the resource requests in (byte-stable output).
 		if docs[i].namespace != docs[j].namespace {
 			return docs[i].namespace < docs[j].namespace
+		}
+
+		// Distinct nameless documents are re-keyed in arrival order
+		// ("unnamed", "unnamed_1", ...), so the re-keyed name is not a
+		// stable ordering key: Bicep calls CreateOrUpdate in arbitrary
+		// order. Break the tie on the document content instead, so the
+		// same set of documents renders byte-identical output either way.
+		if docs[i].yaml != docs[j].yaml {
+			return docs[i].yaml < docs[j].yaml
 		}
 
 		return docs[i].name < docs[j].name
