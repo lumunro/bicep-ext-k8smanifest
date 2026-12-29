@@ -36,6 +36,12 @@ const (
 	maxBootstrapKeyName   = 256
 )
 
+// errNoBootstrap marks an empty stdin: no frame was written at all.
+// Launchers that give the extension an empty pipe (e.g. CI runners
+// running pre-0.50 Bicep, which sends no bootstrap) look exactly
+// like that, so it means plaintext, not a corrupt frame.
+var errNoBootstrap = errors.New("no authentication bootstrap on stdin")
+
 // readBootstrap parses one bootstrap frame from r and returns a TLS
 // config for the authenticated server socket. It requires EOF after
 // the frame: Bicep closes stdin once the frame is written, and any
@@ -58,6 +64,13 @@ func readBootstrapFrame(r io.Reader) (serverBytes, clientBytes []byte, err error
 	var header [16]byte
 
 	if _, err := io.ReadFull(r, header[:]); err != nil {
+		// io.ReadFull returns io.EOF only when no bytes were read at
+		// all: an empty stdin is the no-bootstrap case, while a
+		// partial header is a corrupt frame and stays an error.
+		if errors.Is(err, io.EOF) {
+			return nil, nil, errNoBootstrap
+		}
+
 		return nil, nil, fmt.Errorf("reading bootstrap header: %w", err)
 	}
 
@@ -155,13 +168,20 @@ func serverTLSConfig(serverCert tls.Certificate, clientBytes []byte) (*tls.Confi
 }
 
 // bootstrapFromStdin reads the authentication bootstrap Bicep wrote to
-// stdin. When stdin is a terminal (manual/debug launch), there is no
-// bootstrap to read, so plaintext serving is kept for that case only.
+// stdin. When stdin is a terminal (manual/debug launch) or carries no
+// bootstrap at all (pre-0.50 Bicep, CI runners with an empty stdin
+// pipe), there is nothing to authenticate with, so plaintext serving
+// is kept for those cases.
 func bootstrapFromStdin() (*tls.Config, error) {
 	info, err := os.Stdin.Stat()
 	if err == nil && info.Mode()&os.ModeCharDevice != 0 {
 		return nil, nil
 	}
 
-	return readBootstrap(os.Stdin)
+	cfg, err := readBootstrap(os.Stdin)
+	if errors.Is(err, errNoBootstrap) {
+		return nil, nil
+	}
+
+	return cfg, err
 }
