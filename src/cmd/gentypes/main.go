@@ -697,6 +697,8 @@ type schema struct {
 	Enum                 []any              `json:"enum"`
 	MinLength            *int64             `json:"minLength"`
 	MaxLength            *int64             `json:"maxLength"`
+	MinItems             *int64             `json:"minItems"`
+	MaxItems             *int64             `json:"maxItems"`
 	Pattern              string             `json:"pattern"`
 	Minimum              *float64           `json:"minimum"`
 	Maximum              *float64           `json:"maximum"`
@@ -1038,6 +1040,13 @@ func (g *generator) intOrStringRef() types.ITypeReference {
 // convertObject converts an object schema: a named property object, a map
 // (additionalProperties) or a permissive object (preserve-unknown-fields).
 func (g *generator) convertObject(s *schema, nameHint string) types.ITypeReference {
+	// An object node carrying anyOf/oneOf alongside properties takes the
+	// object branch and the union constraint is dropped: warn instead of
+	// silently producing an over-permissive type.
+	if len(s.Properties) > 0 && (len(s.AnyOf) > 0 || len(s.OneOf) > 0) {
+		g.warn("schema %s has anyOf/oneOf alongside properties; the union constraint is dropped in favour of the object type", nameHint)
+	}
+
 	if len(s.Properties) > 0 || s.AdditionalProperties != nil || s.XPreserveUnknown {
 		return g.anonObject(nameHint, s)
 	}
@@ -1054,8 +1063,8 @@ func (g *generator) convertArray(s *schema, nameHint string) types.ITypeReferenc
 	}
 
 	arr := g.fac.CreateArrayType(item)
-	if s.MinLength != nil || s.MaxLength != nil {
-		arr = g.fac.CreateArrayTypeWithConstraints(item, s.MinLength, s.MaxLength)
+	if s.MinItems != nil || s.MaxItems != nil {
+		arr = g.fac.CreateArrayTypeWithConstraints(item, s.MinItems, s.MaxItems)
 	}
 
 	return g.fac.GetReference(arr)
@@ -1089,10 +1098,17 @@ func (g *generator) convertString(s *schema, nameHint string) types.ITypeReferen
 }
 
 // convertComposite converts anyOf/oneOf schemas to a union of their members.
+// Each member gets its own name hint ("<hint>/anyOf<N>" / "<hint>/oneOf<N>"):
+// sharing the parent hint would memoise every object member onto the first
+// one's anonymous type and collapse the union.
 func (g *generator) convertComposite(s *schema, nameHint string) types.ITypeReference {
 	var members []types.ITypeReference
-	for _, sub := range append(append([]*schema{}, s.AnyOf...), s.OneOf...) {
-		members = append(members, g.convert(sub, nameHint))
+	for i, sub := range s.AnyOf {
+		members = append(members, g.convert(sub, fmt.Sprintf("%s/anyOf%d", nameHint, i)))
+	}
+
+	for i, sub := range s.OneOf {
+		members = append(members, g.convert(sub, fmt.Sprintf("%s/oneOf%d", nameHint, i)))
 	}
 
 	return g.unionOf(members...)
@@ -1105,9 +1121,16 @@ func (g *generator) anonObject(nameHint string, s *schema) types.ITypeReference 
 		return ref
 	}
 
+	// Inline objects carry their own "required" array, just like named
+	// definitions: honour it here instead of marking every property optional.
+	required := map[string]bool{}
+	for _, name := range s.Required {
+		required[name] = true
+	}
+
 	props := make(map[string]types.ObjectTypeProperty, len(s.Properties))
 	for name, p := range s.Properties {
-		props[name] = g.property(nameHint+"."+name, p, false)
+		props[name] = g.property(nameHint+"."+name, p, required[name])
 	}
 
 	addl := g.additionalPropsRef(nameHint, s)
@@ -1317,7 +1340,7 @@ func (g *generator) handAuthoredTypes() (fallback, raw, config types.ITypeRefere
 	rawBody := g.fac.CreateObjectType("K8sManifestRawBody", map[string]types.ObjectTypeProperty{
 		"document": {
 			Type:        g.fac.GetReference(g.fac.CreateAnyType()),
-			Flags:       types.TypePropertyFlagsNone,
+			Flags:       types.TypePropertyFlagsRequired,
 			Description: "The complete manifest document to emit verbatim (it must carry its own apiVersion and kind — e.g. loadYamlContent of a SOPS-encrypted manifest).",
 		},
 	}, nil, nil)
@@ -1375,7 +1398,7 @@ func (g *generator) handAuthoredTypes() (fallback, raw, config types.ITypeRefere
 		"combine": {
 			Type:        boolRef,
 			Flags:       types.TypePropertyFlagsNone,
-			Description: "When true, all manifests are appended to a single '<outputDir>/combined.yaml' file ('---' separated) instead of one file per resource.",
+			Description: "When true, all manifests are rewritten and sorted into a single '<outputDir>/combined.yaml' file ('---' separated) instead of one file per resource.",
 		},
 	}, nil, nil)
 

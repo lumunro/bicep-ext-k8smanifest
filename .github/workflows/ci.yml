@@ -1,10 +1,12 @@
 # Build, test and publish the k8smanifest Bicep extension.
 #
-# - build-test: runs on every push/PR — gofmt, go vet, go test -race,
+# - build-test: runs on manual dispatch only — gofmt, go vet, go test -race,
 #   cross-compile smoke, coverage floor, golangci-lint, govulncheck, then an
-#   EXT_VERSION-stamped build whose artifacts are uploaded.
-# - publish: runs on `v*.*.*` tag pushes and manual dispatch (with a version
-#   input). Verifies src/gen is in sync with the committed swagger for that
+#   EXT_VERSION-stamped build whose artifacts are uploaded. (The push /
+#   pull_request triggers are commented out below while the Bicep-install
+#   step is troubleshot; re-enabling them is a decision, not an oversight.)
+# - publish: runs on manual dispatch (with a version input; the `v*.*.*` tag
+#   trigger is commented out with the rest). Verifies src/gen is in sync with the committed swagger for that
 #   version, builds the release matrix, publishes the multi-platform set to
 #   the OCI registry, and creates a GitHub Release with the per-platform
 #   binaries + local package + checksums (offline/portable channel).
@@ -154,6 +156,16 @@ jobs:
             exit 1
           fi
           echo "==> gen/ byte-stable (index.json differs only in settings.version)"
+
+      # The samples are the end-to-end proof of the determinism contract:
+      # regenerate them from the just-built local package and require the
+      # committed output to be byte-identical. (This runs on manual dispatch
+      # like the rest of the job; it does not depend on re-enabling triggers.)
+      - name: Regenerate sample manifests
+        run: |
+          (cd samples/bicep/hello && bicep local-deploy dev.bicepparam)
+          (cd samples/bicep/raw && bicep local-deploy dev.bicepparam)
+          git diff --exit-code -- samples/manifests
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2

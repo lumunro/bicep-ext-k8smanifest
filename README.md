@@ -58,7 +58,7 @@ deployment — are in [docs/architecture.md](docs/architecture.md).
    index, and is the value the OCI publish uses as the tag):
 
 ```bash
-EXT_VERSION=0.1.10 ./scripts/build.sh
+EXT_VERSION=0.1.10 bash scripts/build.sh
 ```
 
 This regenerates `src/gen/` from `swagger/`, builds

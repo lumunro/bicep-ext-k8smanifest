@@ -9,10 +9,12 @@ import (
 	"bicep-ext-k8smanifest/bicep.azure.com/protos/extension"
 	"bicep-ext-k8smanifest/internal/version"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"maps"
 	"net"
@@ -24,6 +26,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/status"
 )
 
@@ -44,14 +47,19 @@ func main() {
 	}
 
 	// Remove a stale socket from a previous run (e.g. a kill -9 before the
-	// cleanup in serve ran). Only NotExist and nil mean "nothing to remove";
-	// any other Stat error is surfaced explicitly.
-	if _, err := os.Stat(*socket); err != nil && !os.IsNotExist(err) {
-		log.Fatalf("cannot stat socket %s: %v", *socket, err)
+	// cleanup in serve ran). Only a socket file is removed: any other
+	// existing path (directory, regular file, symlink) is an error, so a
+	// mistyped -socket path cannot delete a directory tree.
+	if err := removeStaleSocket(*socket); err != nil {
+		log.Fatalf("%v", err)
 	}
 
-	if err := os.RemoveAll(*socket); err != nil {
-		log.Fatalf("failed to remove existing socket %s: %v", *socket, err)
+	// Bicep >= 0.50 writes an authentication bootstrap to stdin and
+	// closes it before connecting; serve mTLS from then on. A manual
+	// launch from a terminal has no bootstrap and stays plaintext.
+	tlsConfig, err := bootstrapFromStdin()
+	if err != nil {
+		log.Fatalf("authentication bootstrap: %v", err)
 	}
 
 	var lc net.ListenConfig
@@ -63,7 +71,7 @@ func main() {
 
 	log.Printf("k8smanifest extension %s listening on %s", version.Version, *socket)
 
-	if err := serve(listener); err != nil {
+	if err := serve(listener, tlsConfig); err != nil {
 		log.Fatalf("%v", err)
 	}
 }
@@ -71,8 +79,14 @@ func main() {
 // serve runs the gRPC server until a failure or SIGINT/SIGTERM, then
 // gracefully stops it and removes the socket file. Errors are returned
 // (not logged/exited here) so the signal-handler restore defer always runs.
-func serve(listener net.Listener) error {
-	grpcServer := grpc.NewServer()
+func serve(listener net.Listener, tlsConfig *tls.Config) error {
+	serverOpts := []grpc.ServerOption{}
+
+	if tlsConfig != nil {
+		serverOpts = append(serverOpts, grpc.Creds(credentials.NewTLS(tlsConfig)))
+	}
+
+	grpcServer := grpc.NewServer(serverOpts...)
 	extension.RegisterBicepExtensionServer(grpcServer, newServer())
 
 	// Graceful stop on SIGINT/SIGTERM: an interrupted write can leave a
@@ -109,11 +123,37 @@ func serve(listener net.Listener) error {
 		grpcServer.Stop()
 	}
 
-	if err := os.RemoveAll(*socket); err != nil {
-		return fmt.Errorf("removing socket %s: %w", *socket, err)
+	if err := removeStaleSocket(*socket); err != nil {
+		return err
 	}
 
 	return srvErr
+}
+
+// removeStaleSocket removes path only when it is an existing unix socket
+// file (a stale listener from a previous run). A missing path is a no-op;
+// any other existing path is refused rather than removed, so cleanup can
+// never delete a directory tree or a regular file a mistyped -socket
+// pointed at.
+func removeStaleSocket(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+
+		return fmt.Errorf("cannot stat socket %s: %w", path, err)
+	}
+
+	if info.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("refusing to remove %s: existing path is not a socket", path)
+	}
+
+	if err := os.Remove(path); err != nil {
+		return fmt.Errorf("failed to remove existing socket %s: %w", path, err)
+	}
+
+	return nil
 }
 
 func newServer() *bicepExtensionServer {
@@ -144,6 +184,14 @@ func parseRequest(req *extension.ResourceSpecification) (*resourceRequest, error
 
 		if err := dec.Decode(cfg); err != nil {
 			return nil, errors.New("failed to parse extension configuration: " + err.Error())
+		}
+
+		// Decoder.Decode reads exactly one value: require that only
+		// trailing whitespace follows, so a second value or garbage is a
+		// loud error instead of silently ignored config.
+		var trailing any
+		if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+			return nil, errors.New("failed to parse extension configuration: unexpected trailing data")
 		}
 	}
 

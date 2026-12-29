@@ -3,9 +3,11 @@
 # Auto-merge: this file CANNOT express it — enable it on the repo instead:
 #   Settings -> Code security -> Dependabot -> "Automatically merge
 #   version updates" (enable it in the repo's GitHub settings).
-# Merges are check-gated: a PR only merges when CI is green, so a bad bump
-# (e.g. a bicep-types-go change that would flap the byte-stable gen/
-# artifacts) fails the byte-stability check and never merges.
+# CI is currently manual-only (the push/pull_request triggers are commented
+# out in .github/workflows/ci.yml), so a Dependabot PR is not automatically
+# gated: run the workflow manually before merging, or re-enable the triggers
+# first. Without that, a bad bump (e.g. a bicep-types-go change that would
+# flap the byte-stable gen/ artifacts) would merge with no gate at all.
 #
 # Note: the swagger/ pins are deliberate inputs (scripts/update-*.sh), not
 # dependencies — Dependabot correctly has nothing to do with them.

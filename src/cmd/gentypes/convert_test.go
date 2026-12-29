@@ -146,11 +146,20 @@ func TestConvertArray(t *testing.T) {
 		t.Errorf("itemless array item = %s, want AnyType", typ.Type())
 	}
 
-	minLen, maxLen := int64(1), int64(3)
-	bounded := mustBe[*types.ArrayType](t, typeAt(t, g, g.convert(&schema{Type: schemaTypeArray, Items: &schema{Type: schemaTypeString}, MinLength: &minLen, MaxLength: &maxLen}, "x")), "bounded array")
+	minItems, maxItems := int64(1), int64(3)
+	bounded := mustBe[*types.ArrayType](t, typeAt(t, g, g.convert(&schema{Type: schemaTypeArray, Items: &schema{Type: schemaTypeString}, MinItems: &minItems, MaxItems: &maxItems}, "x")), "bounded array")
 
-	if bounded.MinLength == nil || *bounded.MinLength != minLen || bounded.MaxLength == nil || *bounded.MaxLength != maxLen {
-		t.Errorf("length constraints = %v..%v, want %d..%d", bounded.MinLength, bounded.MaxLength, minLen, maxLen)
+	if bounded.MinLength == nil || *bounded.MinLength != minItems || bounded.MaxLength == nil || *bounded.MaxLength != maxItems {
+		t.Errorf("item constraints = %v..%v, want %d..%d", bounded.MinLength, bounded.MaxLength, minItems, maxItems)
+	}
+
+	// String-length bounds on an array schema mean nothing: they must not
+	// leak into the array type.
+	minLen, maxLen := int64(9), int64(99)
+	unbounded := mustBe[*types.ArrayType](t, typeAt(t, g, g.convert(&schema{Type: schemaTypeArray, Items: &schema{Type: schemaTypeString}, MinLength: &minLen, MaxLength: &maxLen}, "x")), "array with string bounds")
+
+	if unbounded.MinLength != nil || unbounded.MaxLength != nil {
+		t.Errorf("array with minLength/maxLength = %v..%v, want unbounded", unbounded.MinLength, unbounded.MaxLength)
 	}
 }
 
@@ -224,6 +233,76 @@ func TestConvertComposite(t *testing.T) {
 	oneOf := mustBe[*types.UnionType](t, typeAt(t, g, g.convert(&schema{OneOf: []*schema{{Type: "boolean"}, {Type: schemaTypeString}}}, "x")), "oneOf")
 	if len(oneOf.Elements) != 2 {
 		t.Errorf("oneOf union has %d elements, want 2", len(oneOf.Elements))
+	}
+}
+
+// TestAnonObjectRequired: an inline object's "required" array flags its
+// properties, just like a named definition's does.
+func TestAnonObjectRequired(t *testing.T) {
+	t.Parallel()
+
+	g := newGenerator(nil)
+
+	obj := mustBe[*types.ObjectType](t, typeAt(t, g, g.convert(&schema{
+		Type:       schemaTypeObject,
+		Required:   []string{"a"},
+		Properties: map[string]*schema{"a": {Type: schemaTypeString}, "b": {Type: schemaTypeString}},
+	}, "Box")), "inline Box")
+
+	if got := obj.Properties["a"].Flags; got != types.TypePropertyFlagsRequired {
+		t.Errorf("required inline property a flags = %v, want required", got)
+	}
+
+	if got := obj.Properties["b"].Flags; got != types.TypePropertyFlagsNone {
+		t.Errorf("optional inline property b flags = %v, want none", got)
+	}
+}
+
+// TestConvertCompositeObjectMembersDoNotCollapse: two object members of
+// an anyOf must become two distinct object types, not the first member
+// twice — sharing the parent name hint memoised them onto one type.
+func TestConvertCompositeObjectMembersDoNotCollapse(t *testing.T) {
+	t.Parallel()
+
+	g := newGenerator(nil)
+
+	u := mustBe[*types.UnionType](t, typeAt(t, g, g.convert(&schema{AnyOf: []*schema{
+		{Type: schemaTypeObject, Properties: map[string]*schema{"a": {Type: schemaTypeString}}},
+		{Type: schemaTypeObject, Properties: map[string]*schema{"b": {Type: schemaTypeString}}},
+	}}, "x")), "anyOf of two objects")
+
+	if len(u.Elements) != 2 {
+		t.Fatalf("anyOf union has %d elements, want 2 distinct object types", len(u.Elements))
+	}
+
+	first := mustBe[*types.ObjectType](t, typeAt(t, g, u.Elements[0]), "first member")
+	second := mustBe[*types.ObjectType](t, typeAt(t, g, u.Elements[1]), "second member")
+
+	if _, ok := first.Properties["a"]; !ok {
+		t.Errorf("first member has no property a: %v", first.Properties)
+	}
+
+	if _, ok := second.Properties["b"]; !ok {
+		t.Errorf("second member has no property b (collapsed onto the first?): %v", second.Properties)
+	}
+}
+
+// TestConvertObjectWithUnionWarns: an object node with both properties and
+// anyOf/oneOf takes the object branch, so the dropped union must be
+// reported as a warning instead of silently over-permitting.
+func TestConvertObjectWithUnionWarns(t *testing.T) {
+	t.Parallel()
+
+	g := newGenerator(nil)
+
+	_ = g.convert(&schema{
+		Type:       schemaTypeObject,
+		Properties: map[string]*schema{"a": {Type: schemaTypeString}},
+		AnyOf:      []*schema{{Type: schemaTypeString}},
+	}, "Box")
+
+	if len(g.warnings) != 1 {
+		t.Errorf("warnings = %v, want exactly the dropped-union warning", g.warnings)
 	}
 }
 

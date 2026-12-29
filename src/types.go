@@ -9,7 +9,7 @@
 // They are committed so a bare `go build` works without the swagger, and so
 // type changes are visible in diffs. Regenerate with:
 //
-//	go run -C src ./cmd/gentypes
+//	go run -C src ./cmd/gentypes -version <EXT_VERSION>
 package main
 
 import _ "embed"

@@ -14,7 +14,7 @@ import (
 // These tests verify the swagger-generated Bicep type files embedded into
 // the binary (see cmd/gentypes). They run against the committed gen/ files,
 // so a fresh checkout passes without the swagger present; after changing the
-// swagger or the generator, re-run `go run ./cmd/gentypes` first.
+// swagger or the generator, re-run `go run ./cmd/gentypes -version <EXT_VERSION>` first.
 
 type genTypes struct {
 	index map[string]any
@@ -230,6 +230,51 @@ func assertRawBody(t *testing.T, g genTypes, body map[string]any) {
 	docType := g.resolve(t, doc["type"])
 	if docType["$type"] != "AnyType" {
 		t.Errorf("document property must be AnyType (the wrapper keeps the manifest opaque), got %v", docType)
+	}
+
+	if got := flagOf(t, doc); got&1 == 0 {
+		t.Errorf("Raw body document is not required (flags %d) — the runtime rejects a body without it", got)
+	}
+}
+
+// TestInlineObjectRequiredFlags: anonymous (inline) spec objects honour
+// their swagger "required" array — Widget.spec.label, Gateway.spec's
+// gatewayClassName/listeners and VolumeSnapshot.spec.source are required
+// in the pinned CRD schemas.
+func TestInlineObjectRequiredFlags(t *testing.T) {
+	t.Parallel()
+
+	g := loadGenTypes(t)
+
+	cases := []struct {
+		object, prop string
+	}{
+		{"io.k8s.api.example.com.v1.Widget.spec", "label"},
+		{"io.k8s.api.gateway.networking.k8s.io.v1.Gateway.spec", "gatewayClassName"},
+		{"io.k8s.api.gateway.networking.k8s.io.v1.Gateway.spec", "listeners"},
+		{"io.k8s.api.snapshot.storage.k8s.io.v1.VolumeSnapshot.spec", "source"},
+	}
+
+	for _, c := range cases {
+		obj, ok := namedObject(g.file, c.object)
+		if !ok {
+			t.Errorf("inline object %s not generated", c.object)
+
+			continue
+		}
+
+		props := propsOf(t, obj)
+
+		p, ok := props[c.prop]
+		if !ok {
+			t.Errorf("%s has no property %s", c.object, c.prop)
+
+			continue
+		}
+
+		if got := flagOf(t, p); got&1 == 0 {
+			t.Errorf("%s.%s is not required (flags %d)", c.object, c.prop, got)
+		}
 	}
 }
 
