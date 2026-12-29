@@ -1105,9 +1105,16 @@ func (g *generator) anonObject(nameHint string, s *schema) types.ITypeReference 
 		return ref
 	}
 
+	// Inline objects carry their own "required" array, just like named
+	// definitions: honour it here instead of marking every property optional.
+	required := map[string]bool{}
+	for _, name := range s.Required {
+		required[name] = true
+	}
+
 	props := make(map[string]types.ObjectTypeProperty, len(s.Properties))
 	for name, p := range s.Properties {
-		props[name] = g.property(nameHint+"."+name, p, false)
+		props[name] = g.property(nameHint+"."+name, p, required[name])
 	}
 
 	addl := g.additionalPropsRef(nameHint, s)
@@ -1317,7 +1324,7 @@ func (g *generator) handAuthoredTypes() (fallback, raw, config types.ITypeRefere
 	rawBody := g.fac.CreateObjectType("K8sManifestRawBody", map[string]types.ObjectTypeProperty{
 		"document": {
 			Type:        g.fac.GetReference(g.fac.CreateAnyType()),
-			Flags:       types.TypePropertyFlagsNone,
+			Flags:       types.TypePropertyFlagsRequired,
 			Description: "The complete manifest document to emit verbatim (it must carry its own apiVersion and kind — e.g. loadYamlContent of a SOPS-encrypted manifest).",
 		},
 	}, nil, nil)

@@ -227,6 +227,28 @@ func TestConvertComposite(t *testing.T) {
 	}
 }
 
+// TestAnonObjectRequired: an inline object's "required" array flags its
+// properties, just like a named definition's does.
+func TestAnonObjectRequired(t *testing.T) {
+	t.Parallel()
+
+	g := newGenerator(nil)
+
+	obj := mustBe[*types.ObjectType](t, typeAt(t, g, g.convert(&schema{
+		Type:       schemaTypeObject,
+		Required:   []string{"a"},
+		Properties: map[string]*schema{"a": {Type: schemaTypeString}, "b": {Type: schemaTypeString}},
+	}, "Box")), "inline Box")
+
+	if got := obj.Properties["a"].Flags; got != types.TypePropertyFlagsRequired {
+		t.Errorf("required inline property a flags = %v, want required", got)
+	}
+
+	if got := obj.Properties["b"].Flags; got != types.TypePropertyFlagsNone {
+		t.Errorf("optional inline property b flags = %v, want none", got)
+	}
+}
+
 func TestConvertIntegerAndBoolean(t *testing.T) {
 	t.Parallel()
 

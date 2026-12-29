@@ -169,7 +169,7 @@
   },
   "settings": {
     "name": "k8smanifest",
-    "version": "0.1.10",
+    "version": "0.1.11",
     "configurationType": {
       "$ref": "types.json#/361"
     }
