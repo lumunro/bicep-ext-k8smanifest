@@ -15,6 +15,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/binary"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -139,6 +140,22 @@ func TestReadBootstrap(t *testing.T) {
 
 	if cfg.ClientAuth != tls.RequireAndVerifyClientCert {
 		t.Fatalf("ClientAuth = %v, want RequireAndVerifyClientCert", cfg.ClientAuth)
+	}
+}
+
+// TestReadBootstrapEmptyStdin: an empty stdin (a CI runner's pipe to a
+// pre-0.50 Bicep, which sends no bootstrap) is the no-bootstrap case,
+// not a corrupt frame — bootstrapFromStdin maps errNoBootstrap to
+// plaintext serving. A partial header must still error.
+func TestReadBootstrapEmptyStdin(t *testing.T) {
+	t.Parallel()
+
+	if _, err := readBootstrap(bytes.NewReader(nil)); !errors.Is(err, errNoBootstrap) {
+		t.Errorf("empty stdin: err = %v, want errNoBootstrap", err)
+	}
+
+	if _, err := readBootstrap(bytes.NewReader([]byte{1, 2, 3})); errors.Is(err, errNoBootstrap) {
+		t.Error("partial header must not be treated as no-bootstrap")
 	}
 }
 
