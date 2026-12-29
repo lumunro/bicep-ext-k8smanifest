@@ -14,7 +14,7 @@ import (
 // These tests verify the swagger-generated Bicep type files embedded into
 // the binary (see cmd/gentypes). They run against the committed gen/ files,
 // so a fresh checkout passes without the swagger present; after changing the
-// swagger or the generator, re-run `go run ./cmd/gentypes` first.
+// swagger or the generator, re-run `go run ./cmd/gentypes -version <EXT_VERSION>` first.
 
 type genTypes struct {
 	index map[string]any

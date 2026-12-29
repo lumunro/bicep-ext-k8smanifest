@@ -106,7 +106,7 @@ var Kinds = []Kind{
 	{Kind: "CiliumNetworkPolicy", Group: GrpCilium, Version: "v2", Namespaced: true},
 	// gateway.networking.k8s.io (v1) — Gateway API (installed as CRDs; the
 	// core swagger has no gateway definitions). The body types come from the
-	// committed Gateway API CRD schemas (swagger/gateway-api.json, refreshed
+	// committed Gateway API CRD schemas (swagger/crd/gateway-api.json, refreshed
 	// by scripts/update-gateway-api.sh), which cmd/gentypes merges alongside
 	// the core swagger. ReferenceGrant is v1beta1: the Gateway API v1 group
 	// carries Gateway/HTTPRoute only.
