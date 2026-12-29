@@ -265,7 +265,24 @@ jobs:
           echo "  { \"experimentalFeaturesEnabled\": { \"localDeploy\": true, \"ociEnabled\": true },"
           echo "    \"extensions\": { \"k8smanifest\": \"br:${REGISTRY}/${REPO}:${EXT_VERSION}\" } }"
 
-      # A push via GITHUB_TOKEN only auto-links NEW packages to this repo.
+      # bicep publish-extension writes no org.opencontainers.image.source
+      # annotation, so GitHub cannot link the package to this repo (and
+      # the package landing page 500s for this artifact type, so the
+      # manual Connect repository UI path is unavailable). Stamp the
+      # annotation onto the same manifest and re-push it so the push
+      # links the package.
+      - name: Install ORAS
+        uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965  # v2.0.5
+
+      - name: Stamp org.opencontainers.image.source annotation
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          oras login "$REGISTRY" --username "${{ github.actor }}" --password-stdin <<< "$GH_TOKEN"
+          oras manifest fetch "$REGISTRY/$REPO:${{ steps.ver.outputs.version }}" -o manifest.json
+          jq '.annotations["org.opencontainers.image.source"] = "https://github.com/${{ github.repository }}"' manifest.json > manifest-annotated.json
+          oras manifest push "$REGISTRY/$REPO:${{ steps.ver.outputs.version }}" manifest-annotated.json
+
       # A package that already exists outside this workflow (e.g. pushed
       # locally with a PAT) stays user-scoped: the registry serves it fine
       # once it is public, so a successful push proves nothing about the
@@ -273,8 +290,7 @@ jobs:
       # anonymous visitors. Verify the link explicitly and fail with the
       # manual fix instructions if it is missing.
       # (There is no REST/GraphQL API to link a container package to a
-      # repo — it is a one-time UI step: Package settings -> Repository
-      # source -> link this repo.)
+      # repo — the fallback is the manual Connect repository UI step.)
       - name: Verify the package is linked to this repo (GHCR)
         if: env.REGISTRY == 'ghcr.io'
         env:
