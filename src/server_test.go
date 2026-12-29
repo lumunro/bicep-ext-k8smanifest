@@ -374,3 +374,90 @@ func TestServeGracefulShutdown(t *testing.T) { //nolint:paralleltest // signals 
 		t.Errorf("socket file still present after shutdown (stat err = %v)", err)
 	}
 }
+
+// TestRemoveStaleSocket: cleanup removes a real stale socket file, and a
+// missing path is a no-op.
+func TestRemoveStaleSocket(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	if err := removeStaleSocket(filepath.Join(dir, "missing.sock")); err != nil {
+		t.Errorf("missing path: %v, want nil", err)
+	}
+
+	sock := filepath.Join(dir, "stale.sock")
+	lc := net.ListenConfig{}
+
+	l, err := lc.Listen(context.Background(), "unix", sock)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+
+	if err := l.Close(); err != nil {
+		t.Fatalf("close listener: %v", err)
+	}
+
+	if err := removeStaleSocket(sock); err != nil {
+		t.Fatalf("stale socket: %v", err)
+	}
+
+	if _, err := os.Stat(sock); !os.IsNotExist(err) {
+		t.Errorf("stale socket still present after cleanup (stat err = %v)", err)
+	}
+}
+
+// TestRemoveStaleSocketRefusesNonSocket: a directory, regular file or
+// symlink at the socket path must be refused and left intact — a mistyped
+// -socket must never delete a tree.
+func TestRemoveStaleSocketRefusesNonSocket(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	tree := filepath.Join(dir, "victim")
+	if err := os.MkdirAll(filepath.Join(tree, "sub"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	keep := filepath.Join(tree, "sub", "keep.txt")
+	if err := os.WriteFile(keep, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := removeStaleSocket(tree); err == nil {
+		t.Error("directory at socket path: expected an error, got nil")
+	} else if !strings.Contains(err.Error(), "not a socket") {
+		t.Errorf("directory error = %v, want a not-a-socket refusal", err)
+	}
+
+	if _, err := os.Stat(keep); err != nil {
+		t.Errorf("directory tree was removed by cleanup: %v", err)
+	}
+
+	file := filepath.Join(dir, "regular")
+	if err := os.WriteFile(file, []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := removeStaleSocket(file); err == nil {
+		t.Error("regular file at socket path: expected an error, got nil")
+	}
+
+	if _, err := os.Stat(file); err != nil {
+		t.Errorf("regular file was removed by cleanup: %v", err)
+	}
+
+	link := filepath.Join(dir, "link.sock")
+	if err := os.Symlink(file, link); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := removeStaleSocket(link); err == nil {
+		t.Error("symlink at socket path: expected an error, got nil")
+	}
+
+	if _, err := os.Stat(link); err != nil {
+		t.Errorf("symlink was removed by cleanup: %v", err)
+	}
+}

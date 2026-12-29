@@ -44,14 +44,11 @@ func main() {
 	}
 
 	// Remove a stale socket from a previous run (e.g. a kill -9 before the
-	// cleanup in serve ran). Only NotExist and nil mean "nothing to remove";
-	// any other Stat error is surfaced explicitly.
-	if _, err := os.Stat(*socket); err != nil && !os.IsNotExist(err) {
-		log.Fatalf("cannot stat socket %s: %v", *socket, err)
-	}
-
-	if err := os.RemoveAll(*socket); err != nil {
-		log.Fatalf("failed to remove existing socket %s: %v", *socket, err)
+	// cleanup in serve ran). Only a socket file is removed: any other
+	// existing path (directory, regular file, symlink) is an error, so a
+	// mistyped -socket path cannot delete a directory tree.
+	if err := removeStaleSocket(*socket); err != nil {
+		log.Fatalf("%v", err)
 	}
 
 	var lc net.ListenConfig
@@ -109,11 +106,37 @@ func serve(listener net.Listener) error {
 		grpcServer.Stop()
 	}
 
-	if err := os.RemoveAll(*socket); err != nil {
-		return fmt.Errorf("removing socket %s: %w", *socket, err)
+	if err := removeStaleSocket(*socket); err != nil {
+		return err
 	}
 
 	return srvErr
+}
+
+// removeStaleSocket removes path only when it is an existing unix socket
+// file (a stale listener from a previous run). A missing path is a no-op;
+// any other existing path is refused rather than removed, so cleanup can
+// never delete a directory tree or a regular file a mistyped -socket
+// pointed at.
+func removeStaleSocket(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+
+		return fmt.Errorf("cannot stat socket %s: %w", path, err)
+	}
+
+	if info.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("refusing to remove %s: existing path is not a socket", path)
+	}
+
+	if err := os.Remove(path); err != nil {
+		return fmt.Errorf("failed to remove existing socket %s: %w", path, err)
+	}
+
+	return nil
 }
 
 func newServer() *bicepExtensionServer {

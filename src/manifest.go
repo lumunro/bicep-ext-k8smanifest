@@ -69,7 +69,11 @@ var (
 )
 
 // combinedDoc is one buffered YAML document for a combined file.
+// apiVersion is part of the document identity: the same kind, namespace
+// and name in two API groups (core Event vs events.k8s.io Event) are
+// distinct resources and must both survive in the combined file.
 type combinedDoc struct {
+	apiVersion   string
 	kind         string
 	namespace    string
 	name         string
@@ -359,7 +363,12 @@ func manifestFileName(meta resourceMeta, ns, name string) string {
 		middle = sanitizeName(ns) + "-"
 	}
 
-	suffix := fmt.Sprintf("%s-%s%s.yaml", kebabCase(meta.kind), middle, sanitizeName(name))
+	// The kind comes from the Bicep type or, for raw documents, from the
+	// wrapped manifest itself, so it is untrusted: sanitise it like the
+	// group/namespace/name components. kebabCase alone preserves '/' and
+	// '.', so a kind such as "../escaped" would escape the output directory
+	// when the file name is joined onto it.
+	suffix := fmt.Sprintf("%s-%s%s.yaml", sanitizeName(kebabCase(meta.kind)), middle, sanitizeName(name))
 	if group == "" {
 		return suffix
 	}
@@ -705,12 +714,31 @@ func writeManifest(cfg *extensionConfig, r *manifestResult) (string, error) {
 		}
 	}
 
-	path := filepath.Join(dir, fileName)
+	path, err := containedPath(dir, fileName)
+	if err != nil {
+		return "", err
+	}
+
 	if err := os.WriteFile(path, []byte(r.yaml), 0o600); err != nil {
 		return "", fmt.Errorf("failed to write manifest file %q: %w", path, err)
 	}
 
 	singleFileOwners[fileKey(dir, fileName)] = owner
+
+	return path, nil
+}
+
+// containedPath joins fileName onto dir and refuses the result when it
+// would land outside dir (a file name carrying a separator or a ".."
+// segment). Defence in depth behind sanitizeName: a single-file write must
+// never create or truncate a file outside the output directory.
+func containedPath(dir, fileName string) (string, error) {
+	path := filepath.Join(dir, fileName)
+
+	rel, err := filepath.Rel(dir, path)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("manifest file name %q escapes output directory %q", fileName, dir)
+	}
 
 	return path, nil
 }
@@ -737,7 +765,7 @@ func disambiguateSingleFileName(dir, fileName string, owner singleFileOwner) (st
 // is re-keyed under a fresh name ("unnamed_2", "probe_job_2", ...) instead.
 func upsertCombinedDoc(docs []combinedDoc, doc combinedDoc) []combinedDoc {
 	for i, d := range docs {
-		if d.kind != doc.kind || d.namespace != doc.namespace || d.name != doc.name {
+		if d.apiVersion != doc.apiVersion || d.kind != doc.kind || d.namespace != doc.namespace || d.name != doc.name {
 			continue
 		}
 
@@ -758,7 +786,7 @@ func upsertCombinedDoc(docs []combinedDoc, doc combinedDoc) []combinedDoc {
 		// metadata, which nameless kinds do not have).
 		for n := 1; ; n++ {
 			candidate := doc.name + "_" + strconv.Itoa(n)
-			if !docKeyExists(docs, doc.kind, doc.namespace, candidate) {
+			if !docKeyExists(docs, doc.apiVersion, doc.kind, doc.namespace, candidate) {
 				doc.name = candidate
 
 				return append(docs, doc)
@@ -769,9 +797,9 @@ func upsertCombinedDoc(docs []combinedDoc, doc combinedDoc) []combinedDoc {
 	return append(docs, doc)
 }
 
-func docKeyExists(docs []combinedDoc, kind, namespace, name string) bool {
+func docKeyExists(docs []combinedDoc, apiVersion, kind, namespace, name string) bool {
 	for _, d := range docs {
-		if d.kind == kind && d.namespace == namespace && d.name == name {
+		if d.apiVersion == apiVersion && d.kind == kind && d.namespace == namespace && d.name == name {
 			return true
 		}
 	}
@@ -800,6 +828,7 @@ func writeCombinedManifest(cfg *extensionConfig, r *manifestResult) (string, err
 	// metadata.name (nameless or generateName-only) are re-keyed by
 	// upsertCombinedDoc so that distinct documents all survive.
 	doc := combinedDoc{
+		apiVersion:   r.meta.apiVersion,
 		kind:         r.meta.kind,
 		namespace:    r.ns,
 		name:         r.name,
@@ -817,6 +846,12 @@ func writeCombinedManifest(cfg *extensionConfig, r *manifestResult) (string, err
 	sort.SliceStable(docs, func(i, j int) bool {
 		if docs[i].priority != docs[j].priority {
 			return docs[i].priority < docs[j].priority
+		}
+
+		// The apiVersion tiebreaker (before kind) keeps the two Event
+		// groups distinct and deterministically ordered.
+		if docs[i].apiVersion != docs[j].apiVersion {
+			return docs[i].apiVersion < docs[j].apiVersion
 		}
 
 		if docs[i].kind != docs[j].kind {

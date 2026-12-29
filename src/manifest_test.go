@@ -1099,3 +1099,121 @@ func TestHasLeadingIndicator(t *testing.T) {
 		}
 	}
 }
+
+// TestManifestFileNameSanitisesKind: the kind is untrusted (raw documents
+// carry their own kind; fallback types pass parts[1] straight through), so
+// separators in it must not reach the file name.
+func TestManifestFileNameSanitisesKind(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		kind, want string
+	}{
+		{"../escaped", "..-escaped-x.yaml"},
+		{"..\\escaped", "..-escaped-x.yaml"},
+		{"My/Widget", "my-widget-x.yaml"},
+		{"HorizontalPodAutoscaler", "horizontal-pod-autoscaler-x.yaml"},
+	}
+
+	for _, tc := range cases {
+		got := manifestFileName(resourceMeta{kind: tc.kind, apiVersion: "v1"}, "", "x")
+		if got != tc.want {
+			t.Errorf("manifestFileName(kind %q) = %q, want %q", tc.kind, got, tc.want)
+		}
+
+		if strings.ContainsAny(got, "/\\") {
+			t.Errorf("manifestFileName(kind %q) = %q contains a path separator", tc.kind, got)
+		}
+	}
+}
+
+// TestWriteManifestRawKindCannotEscapeOutputDir: a raw document whose kind
+// carries a traversal segment must still write inside the output directory.
+func TestWriteManifestRawKindCannotEscapeOutputDir(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	dir := filepath.Join(root, "out")
+
+	r := &resourceRequest{
+		Type:       "k8smanifest/Raw",
+		APIVersion: "v1",
+		Properties: `{"document":{"apiVersion":"v1","kind":"../escaped","metadata":{"name":"x","namespace":"ns1"}}}`,
+		config:     &extensionConfig{OutputDir: dir},
+	}
+
+	res, err := computeManifest(r)
+	if err != nil {
+		t.Fatalf("computeManifest: %v", err)
+	}
+
+	path, err := writeManifest(&extensionConfig{OutputDir: dir}, res)
+	if err != nil {
+		t.Fatalf("writeManifest: %v", err)
+	}
+
+	if !strings.HasPrefix(path, dir+string(filepath.Separator)) {
+		t.Errorf("written path %q is outside output dir %q", path, dir)
+	}
+
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(entries) != 1 || entries[0].Name() != "out" {
+		t.Errorf("parent dir contains %v, want only the output dir (no escaped file)", entries)
+	}
+}
+
+// TestWriteManifestCombinedBothEventGroups: core Event and
+// events.k8s.io Event are distinct resources even with the same name and
+// namespace; both must survive in the combined file.
+func TestWriteManifestCombinedBothEventGroups(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	cfg := &extensionConfig{OutputDir: dir, Combine: true}
+
+	write := func(bicepType string) {
+		t.Helper()
+
+		r := &resourceRequest{
+			Type:       bicepType,
+			APIVersion: "v1",
+			Properties: `{"metadata":{"name":"evt","namespace":"ns1"},"reason":"r"}`,
+			config:     cfg,
+		}
+
+		res, err := computeManifest(r)
+		if err != nil {
+			t.Fatalf("computeManifest(%s): %v", bicepType, err)
+		}
+
+		if _, err := writeManifest(cfg, res); err != nil {
+			t.Fatalf("writeManifest(%s): %v", bicepType, err)
+		}
+	}
+
+	write("core/Event")
+	write("events.k8s.io/Event")
+
+	b, err := os.ReadFile(filepath.Join(dir, combinedFileName)) //nolint:gosec // path is a fixed temp test dir
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s := string(b)
+
+	if got := strings.Count(s, "kind: Event"); got != 2 {
+		t.Errorf("combined.yaml has %d Event documents, want 2:\n%s", got, s)
+	}
+
+	if !strings.Contains(s, "apiVersion: v1") || !strings.Contains(s, "apiVersion: events.k8s.io/v1") {
+		t.Errorf("combined.yaml missing one of the two Event apiVersions:\n%s", s)
+	}
+
+	if strings.Index(s, "apiVersion: events.k8s.io/v1") > strings.Index(s, "apiVersion: v1") {
+		t.Errorf("events.k8s.io Event should sort before core Event (apiVersion tiebreaker):\n%s", s)
+	}
+}
