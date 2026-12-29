@@ -367,7 +367,7 @@ func TestServeGracefulShutdown(t *testing.T) { //nolint:paralleltest // signals 
 	done := make(chan error, 1)
 
 	go func() {
-		done <- serve(l)
+		done <- serve(l, nil)
 	}()
 
 	conn, err := grpc.NewClient("passthrough://serve-test", grpc.WithContextDialer(

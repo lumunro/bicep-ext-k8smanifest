@@ -9,6 +9,7 @@ import (
 	"bicep-ext-k8smanifest/bicep.azure.com/protos/extension"
 	"bicep-ext-k8smanifest/internal/version"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -25,6 +26,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/status"
 )
 
@@ -52,6 +54,14 @@ func main() {
 		log.Fatalf("%v", err)
 	}
 
+	// Bicep >= 0.50 writes an authentication bootstrap to stdin and
+	// closes it before connecting; serve mTLS from then on. A manual
+	// launch from a terminal has no bootstrap and stays plaintext.
+	tlsConfig, err := bootstrapFromStdin()
+	if err != nil {
+		log.Fatalf("authentication bootstrap: %v", err)
+	}
+
 	var lc net.ListenConfig
 
 	listener, err := lc.Listen(context.Background(), "unix", *socket)
@@ -61,7 +71,7 @@ func main() {
 
 	log.Printf("k8smanifest extension %s listening on %s", version.Version, *socket)
 
-	if err := serve(listener); err != nil {
+	if err := serve(listener, tlsConfig); err != nil {
 		log.Fatalf("%v", err)
 	}
 }
@@ -69,8 +79,14 @@ func main() {
 // serve runs the gRPC server until a failure or SIGINT/SIGTERM, then
 // gracefully stops it and removes the socket file. Errors are returned
 // (not logged/exited here) so the signal-handler restore defer always runs.
-func serve(listener net.Listener) error {
-	grpcServer := grpc.NewServer()
+func serve(listener net.Listener, tlsConfig *tls.Config) error {
+	serverOpts := []grpc.ServerOption{}
+
+	if tlsConfig != nil {
+		serverOpts = append(serverOpts, grpc.Creds(credentials.NewTLS(tlsConfig)))
+	}
+
+	grpcServer := grpc.NewServer(serverOpts...)
 	extension.RegisterBicepExtensionServer(grpcServer, newServer())
 
 	// Graceful stop on SIGINT/SIGTERM: an interrupted write can leave a
