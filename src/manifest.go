@@ -1058,11 +1058,15 @@ func writeCombinedManifest(cfg *extensionConfig, r *manifestResult) (string, err
 		}
 
 		// Distinct nameless documents are re-keyed in arrival order
-		// ("unnamed", "unnamed_1", ...), so the re-keyed name is not a
-		// stable ordering key: Bicep calls CreateOrUpdate in arbitrary
-		// order. Break the tie on the document content instead, so the
-		// same set of documents renders byte-identical output either way.
-		if docs[i].yaml != docs[j].yaml {
+		// ("unnamed", "unnamed_1", ...), so for two nameless documents
+		// the re-keyed name is not a stable ordering key: Bicep calls
+		// CreateOrUpdate in arbitrary order. Break that tie on the
+		// document content instead, so the same set of documents renders
+		// byte-identical output either way. Explicitly named documents
+		// keep the name tiebreak: their names are stable identities, and
+		// ordering them by content would reorder e.g. Namespaces by
+		// their labels.
+		if !docs[i].explicitName && !docs[j].explicitName && docs[i].yaml != docs[j].yaml {
 			return docs[i].yaml < docs[j].yaml
 		}
 

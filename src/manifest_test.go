@@ -951,6 +951,62 @@ func writeNamelessEvent(t *testing.T, dir, reason string) {
 	}
 }
 
+// TestCombinedExplicitNamesSortByNameNotContent: the content tiebreak is
+// only for nameless documents. Explicitly named documents sort by name,
+// even when a label makes one document's YAML lexically smaller — the
+// unscoped tiebreak reordered the z02 Namespaces by their pod-security
+// labels instead of by name.
+func TestCombinedExplicitNamesSortByNameNotContent(t *testing.T) {
+	t.Parallel()
+
+	write := func(dir, name, label string) {
+		t.Helper()
+
+		cfg := &extensionConfig{OutputDir: dir, Combine: true}
+		r := &resourceRequest{
+			Type:       configMapType,
+			APIVersion: "v1",
+			Properties: fmt.Sprintf(`{"metadata":{"name":%q,"namespace":"ns1","labels":{"app":%q}},"data":{"k":"v"}}`, name, label),
+			config:     cfg,
+		}
+
+		res, err := computeManifest(r)
+		if err != nil {
+			t.Fatalf("computeManifest(%s): %v", name, err)
+		}
+
+		if _, err := writeManifest(cfg, res); err != nil {
+			t.Fatalf("writeManifest(%s): %v", name, err)
+		}
+	}
+
+	first, second := t.TempDir(), t.TempDir()
+
+	write(first, "aaa", "zebra")
+	write(first, "zzz", "aardvark")
+
+	write(second, "zzz", "aardvark")
+	write(second, "aaa", "zebra")
+
+	b1, err := os.ReadFile(filepath.Join(first, combinedFileName)) //nolint:gosec // path is a fixed temp test dir
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	b2, err := os.ReadFile(filepath.Join(second, combinedFileName)) //nolint:gosec // path is a fixed temp test dir
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !bytes.Equal(b1, b2) {
+		t.Errorf("combined.yaml differs by write order:\nfirst:\n%s\nsecond:\n%s", b1, b2)
+	}
+
+	if strings.Index(string(b1), "name: aaa") > strings.Index(string(b1), "name: zzz") {
+		t.Errorf("explicitly named documents must sort by name, not by YAML content:\n%s", b1)
+	}
+}
+
 // TestCombinedNamelessReinvocationOfSecond: re-invoking the *second*
 // nameless document (the one re-keyed to "unnamed_1") must dedupe, not
 // allocate "unnamed_2" — the first-match scan used to find the first
